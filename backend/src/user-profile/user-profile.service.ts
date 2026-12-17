@@ -29,6 +29,8 @@ export interface UserProfile {
   email?: string;
   rating: number;
   ratingCount: number;
+  /** Wallet addresses that have already rated this profile — see `rateUser()` (#897). */
+  ratedBy?: string[];
   completedJobs: number;
   status: UserStatus;
   skills?: string[];
@@ -249,9 +251,18 @@ export class UserProfileService implements OnModuleInit {
   /**
    * Rate a user profile
    * Updates the overall rating using a weighted average
+   *
+   * Rejects a second rating from the same wallet (#897): without this, a client retrying a
+   * submission it isn't sure went through (e.g. after a perceived timeout) would count as a
+   * second, independent data point and skew both `rating` and `ratingCount`.
    */
   async rateUser(id: string, dto: RateUserDto): Promise<UserProfile> {
     const profile = await this.findById(id);
+
+    const ratedBy = profile.ratedBy ?? [];
+    if (ratedBy.includes(dto.walletAddress)) {
+      throw new ConflictException('This wallet has already rated this profile');
+    }
 
     // Calculate new rating using weighted average
     const totalRating = profile.rating * profile.ratingCount;
@@ -260,6 +271,7 @@ export class UserProfileService implements OnModuleInit {
 
     profile.rating = Math.round(newRating * 100) / 100; // Round to 2 decimal places
     profile.ratingCount = newRatingCount;
+    profile.ratedBy = [...ratedBy, dto.walletAddress];
     profile.updatedAt = new Date().toISOString();
 
     await this.persist(profile);
@@ -311,6 +323,23 @@ export class UserProfileService implements OnModuleInit {
   async verifyUser(id: string): Promise<UserProfile> {
     const profile = await this.findById(id);
     profile.isVerified = true;
+    profile.updatedAt = new Date().toISOString();
+    await this.persist(profile);
+    return profile;
+  }
+
+  /**
+   * Revoke a previously granted verification badge (#895).
+   *
+   * Verification had no way back out: once `isVerified` was set, nothing in this codebase
+   * could ever clear it again, so a wallet that later stopped meeting the verification
+   * criteria (e.g. a revoked external attestation) kept the badge forever. This gives an
+   * admin an explicit path to revoke it once they learn — through whatever out-of-band
+   * process surfaces that — that a wallet no longer qualifies.
+   */
+  async unverifyUser(id: string): Promise<UserProfile> {
+    const profile = await this.findById(id);
+    profile.isVerified = false;
     profile.updatedAt = new Date().toISOString();
     await this.persist(profile);
     return profile;
